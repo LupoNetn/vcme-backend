@@ -11,6 +11,7 @@ import (
 	call "github.com/luponetn/vcme/internal/calls"
 	"github.com/luponetn/vcme/internal/config"
 	"github.com/luponetn/vcme/internal/db"
+	"github.com/luponetn/vcme/internal/turn"
 	"github.com/luponetn/vcme/internal/ws"
 )
 
@@ -84,6 +85,7 @@ func main() {
 	//registering the routes
 	auth.RegisterAuthRoutes(router, authHandler)
 	call.RegisterCallRoutes(router, callHandler, cfg)
+	turn.RegisterTurnRoutes(router, turn.NewHandler(cfg), cfg)
 
 	server := &http.Server{
 		Addr:         ":" + app.config.Port,

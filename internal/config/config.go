@@ -13,6 +13,10 @@ type Config struct {
 	JWTAccessSecret  string
 	JWTRefreshSecret string
 	ClientOrigin     string
+	// MeteredAPIKey is optional: without it the TURN credentials endpoint
+	// reports TURN as not configured and calls rely on STUN only.
+	MeteredAPIKey string
+	MeteredDomain string
 }
 
 // LoadConfig initializes the configuration.
@@ -46,6 +50,8 @@ func LoadConfig() (*Config, error) {
 		JWTAccessSecret:  jwtAccessSecret,
 		JWTRefreshSecret: jwtRefreshSecret,
 		ClientOrigin:     clientOrigin,
+		MeteredAPIKey:    os.Getenv("METERED_API_KEY"),
+		MeteredDomain:    getEnvWithDefault("METERED_DOMAIN", "vcme.metered.live"),
 	}, nil
 }
 

@@ -1,32 +1,26 @@
 package ws
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
 	"sync"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/luponetn/vcme/internal/config"
 	"github.com/luponetn/vcme/internal/db"
 	"github.com/luponetn/vcme/internal/util"
 )
 
-var (
-	websocketUpgrader = websocket.Upgrader{
-		ReadBufferSize:  1024,
-		WriteBufferSize: 1024,
-		CheckOrigin: func(r *http.Request) bool {
-			return true
-		},
-	}
-)
-
 type clientList map[*Client]bool
 type clientsByID map[string]*Client
 type eventHandler func(client *Client, event Event) error
 
+// Manager owns all live connections and rooms. Rooms and connections live
+// in this process's memory only, so the service is single-instance.
 type Manager struct {
 	r           *gin.Engine
 	clients     clientList
@@ -36,6 +30,12 @@ type Manager struct {
 	mu          sync.Mutex
 	queries     db.Queries
 	cfg         *config.Config
+
+	// Injectable DB seams so room logic can be unit-tested without a
+	// database. Nil in production, where the sqlc queries are used.
+	hostIDLookup         func(ctx context.Context, callID uuid.UUID) (uuid.UUID, error)
+	nameLookup           func(ctx context.Context, userID string) (string, error)
+	persistParticipantFn func(ctx context.Context, callID, userID uuid.UUID) error
 }
 
 func NewManager(r *gin.Engine, querier *db.Queries, cfg *config.Config) *Manager {
@@ -45,52 +45,59 @@ func NewManager(r *gin.Engine, querier *db.Queries, cfg *config.Config) *Manager
 		clientsByID: make(clientsByID),
 		handlers:    make(map[string]eventHandler),
 		rooms:       make(map[string]*Room),
-		queries:     *querier,
 		cfg:         cfg,
+	}
+	if querier != nil {
+		m.queries = *querier
 	}
 	m.RegisterEventHandler()
 	return m
 }
 
-func (m *Manager) ServeWS(c *gin.Context) {
-	log.Println("new websocket connection")
+func (m *Manager) clientOrigin() string {
+	if m.cfg != nil && m.cfg.ClientOrigin != "" {
+		return m.cfg.ClientOrigin
+	}
+	return "http://localhost:5173"
+}
 
-	//get connected client's id from token in query param - Validate BEFORE upgrading
+func (m *Manager) ServeWS(c *gin.Context) {
+	// Validate the token BEFORE upgrading. Browsers cannot set headers on
+	// a WebSocket handshake, so the access token travels as a query param.
 	token := c.Query("token")
 	if token == "" {
-		log.Printf("no token provided in request")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "token is required"})
 		return
 	}
 
 	claims, err := util.VerifyToken(token, m.cfg.JWTAccessSecret)
 	if err != nil {
-		log.Printf("invalid token: %v", err)
+		log.Printf("invalid websocket token: %v", err)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid token"})
 		return
 	}
 
-	clientIDStr := claims.UserID
-	/*
-	 TODO: Convert clientIDStr from uuid.UUID -> string
-	*/
-
-	//upgrade http connection to websocket
-	conn, err := websocketUpgrader.Upgrade(c.Writer, c.Request, nil)
+	upgrader := websocket.Upgrader{
+		ReadBufferSize:  1024,
+		WriteBufferSize: 1024,
+		CheckOrigin: func(r *http.Request) bool {
+			return checkOrigin(m.clientOrigin(), r)
+		},
+	}
+	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
-		log.Printf("error upgrading connection: %v", err)
+		log.Printf("error upgrading websocket connection: %v", err)
 		return
 	}
 
-	client := NewClient(clientIDStr.String(), conn, m)
-	m.AddClient(client, clientIDStr.String())
+	client := NewClient(claims.UserID.String(), conn, m)
+	m.AddClient(client)
 
-	//start listening for processes from other clients
 	go client.Listen()
 	go client.Send()
 }
 
-// register event handlers for the different event types
+// RegisterEventHandler wires event types to handlers.
 func (m *Manager) RegisterEventHandler() {
 	m.handlers[EventTypeAnswer] = m.handleAnswer
 	m.handlers[EventTypeOffer] = m.handleOffer
@@ -102,78 +109,97 @@ func (m *Manager) RegisterEventHandler() {
 	m.handlers[EventTypeGetInitiator] = m.handleGetInitiator
 	m.handlers[EventTypeSendEmoji] = m.handleSendEmoji
 	m.handlers[EventTypeSendChatMessage] = m.handleSendChatMessage
+	m.handlers[EventTypeMediaState] = m.handleMediaState
 }
 
-// send event to the manager for routing
+// RouteEvent dispatches an event to its handler. Unknown types return an
+// error, which Listen logs without killing the connection.
 func (m *Manager) RouteEvent(c *Client, event Event) error {
-	if _, ok := m.handlers[event.EventType]; !ok {
-		log.Printf("no handler for specified event: %v", event.EventType)
+	handler, ok := m.handlers[event.EventType]
+	if !ok {
 		return fmt.Errorf("no handler for specified event: %v", event.EventType)
 	}
-
-	return m.handlers[event.EventType](c, event)
+	return handler(c, event)
 }
 
-func (m *Manager) AddClient(client *Client, clientID string) {
+func (m *Manager) AddClient(client *Client) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.clients[client] = true
-	m.clientsByID[clientID] = client
+	// A duplicate login replaces the id mapping; the old socket's cleanup
+	// only deletes the mapping if it still points at the old socket.
+	m.clientsByID[client.id] = client
 }
 
-func (m *Manager) RemoveClient(client *Client, clientID string) {
-	m.mu.Lock()
-	if _, ok := m.clients[client]; ok {
-		client.connection.Close()
-		delete(m.clients, client)
-	}
+// disconnectClient is the single cleanup path for a dead socket, run at
+// most once whether Listen or Send exits first: unregister, leave the room
+// (broadcasting participant_left, or call_terminated + teardown for the
+// host), and close the connection.
+func (m *Manager) disconnectClient(c *Client) {
+	c.cleanupOnce.Do(func() {
+		m.mu.Lock()
+		delete(m.clients, c)
+		if m.clientsByID[c.id] == c {
+			delete(m.clientsByID, c.id)
+		}
+		m.mu.Unlock()
 
-	if clientID != "" {
-		delete(m.clientsByID, clientID)
-	}
-	m.mu.Unlock()
+		if roomID := c.getRoomID(); roomID != "" {
+			m.leaveRoom(c, roomID)
+		}
 
-	// Cleanup from any room they were in
-	if client.RoomID != "" {
-		m.RemoveClientFromRoom(client)
-	}
+		if c.connection != nil {
+			_ = c.connection.Close()
+		}
+	})
 }
 
-func (m *Manager) RemoveClientFromRoom(c *Client) {
-	m.mu.Lock()
-	room, ok := m.rooms[c.RoomID]
-	m.mu.Unlock()
-
+// leaveRoom removes c from the named room and notifies whoever needs to
+// know. It is shared by explicit leave_room and socket disconnect. Removal
+// is identity-checked: a stale duplicate socket cannot evict or terminate
+// the room its newer replacement is seated in.
+func (m *Manager) leaveRoom(c *Client, callID string) {
+	room, ok := m.getRoom(callID)
 	if !ok {
+		c.clearRoomID(callID)
 		return
 	}
 
-	room.mu.Lock()
-	delete(room.Participants, c.id)
-	delete(room.WaitingRoom, c.id)
-
-	// Remove from ParticipantsList
-	for i, id := range room.ParticipantsList {
-		if id == c.id {
-			room.ParticipantsList = append(room.ParticipantsList[:i], room.ParticipantsList[i+1:]...)
-			break
-		}
-	}
-
-	isEmpty := len(room.Participants) == 0 && len(room.WaitingRoom) == 0
-	room.mu.Unlock()
-
-	if isEmpty {
+	if c.id == room.HostID && room.isCurrentHostSocket(c) {
+		// Host leaving ends the call for everyone, waiting room included.
 		m.mu.Lock()
-		// Re-check under manager lock to avoid race conditions
-		if r, ok := m.rooms[c.RoomID]; ok {
-			r.mu.Lock()
-			if len(r.Participants) == 0 && len(r.WaitingRoom) == 0 {
-				delete(m.rooms, c.RoomID)
-				log.Printf("room %s deleted as it is empty", c.RoomID)
-			}
-			r.mu.Unlock()
+		if m.rooms[callID] == room {
+			delete(m.rooms, callID)
 		}
 		m.mu.Unlock()
+
+		recipients := room.teardown()
+		for _, recipient := range recipients {
+			recipient.clearRoomID(callID)
+		}
+		c.clearRoomID(callID)
+		broadcastEvent(recipients, EventTypeCallTerminated, CallTerminatedPayload{
+			Message: "Host ended the call",
+			CallID:  callID,
+			HostID:  room.HostID,
+		})
+		log.Printf("host %s left room %s; call terminated for %d clients", c.id, callID, len(recipients))
+		return
 	}
+
+	removed, ids, details, remaining := room.removeClient(c)
+	c.clearRoomID(callID)
+	if !removed {
+		// Waiting-room guest, or a stale socket whose seat was taken over
+		// by a reconnect: nobody in the call needs a participant_left.
+		return
+	}
+	broadcastEvent(remaining, EventTypeParticipantLeft, ParticipantLeftPayload{
+		Message:            "participant left",
+		CallID:             callID,
+		ParticipantID:      c.id,
+		Participants:       ids,
+		ParticipantDetails: details,
+	})
+	log.Printf("participant %s left room %s", c.id, callID)
 }
